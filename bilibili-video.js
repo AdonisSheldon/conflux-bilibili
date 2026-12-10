@@ -10,7 +10,7 @@ function fail(code, message, retryable = false) {
 }
 
 async function request(ctx, url, query, { session = "", ttl = 0 } = {}) {
-  const headers = { "User-Agent": "ConfluxBiliVideo/1.1" };
+  const headers = { "User-Agent": "ConfluxBiliVideo/1.2" };
   if (session) {
     if (!url.startsWith(BILI_API + "/")) fail("internal", "账号信息只能发送到 B 站 API。");
     headers.Cookie = "SESSDATA=" + session;
@@ -36,7 +36,7 @@ async function api(ctx, path, query, options) {
   if (path === "/x/web-interface/view" && [-404, 62002].includes(body.code)) return null;
   if ([-352, -412, -509, 412, 429].includes(body.code)) fail("rate_limited", "B 站暂时限制了这个请求（" + body.code + "）。请稍后再试。", true);
   if (body.code === -101 && (path.startsWith("/x/v3/fav/") || path === "/x/web-interface/nav" || path === "/x/player/playurl")) {
-    fail("invalid_params", "请在当前入口填写或更新本人的 SESSDATA。");
+    fail("invalid_params", "请在「哔哩哔哩视频」的扩展包设置里填写或更新本人的 SESSDATA。");
   }
   fail("unavailable", "B 站返回 " + body.code + "：" + String(body.message || "此内容暂不可用"), [-500, -502, -503, -504].includes(body.code));
 }
@@ -142,16 +142,17 @@ function folderID(value) {
   return match[1];
 }
 
-function readSession(params) {
-  const token = String(params.session || "").trim().replace(/^SESSDATA=/i, "");
+// 包设置由所有入口共享。https://docs.conflux.one/author/settings.html
+function readSession(ctx) {
+  const token = String((ctx.settings || {}).sessdata || "").trim().replace(/^SESSDATA=/i, "");
   if (token && (!/^[\x21-\x7e]+$/.test(token) || token.includes(";"))) {
-    fail("invalid_params", "账号配置只填写 SESSDATA 的值。");
+    fail("invalid_params", "请在扩展包设置里只填写本人的 SESSDATA 值。");
   }
   return token;
 }
 
 async function folderVideos(ctx, input, fid) {
-  const session = readSession(input.params || {});
+  const session = readSession(ctx);
   const page = pageOf(input);
   const data = await api(ctx, "/x/v3/fav/resource/list", {
     media_id: fid, pn: page, ps: PAGE_SIZE, order: "mtime",
@@ -164,14 +165,14 @@ async function folderVideos(ctx, input, fid) {
 async function favorites(ctx, input) {
   const params = input.params || {};
   if (String(params.folder || "").trim()) return folderVideos(ctx, input, folderID(params.folder));
-  const session = readSession(params);
+  const session = readSession(ctx);
   let uid;
   if (String(params.uid || "").trim()) {
     uid = userID(params.uid);
   } else {
-    if (!session) fail("invalid_params", "请填写空间 UID 或指定收藏夹。已配置本人登录状态时可留空。");
+    if (!session) fail("invalid_params", "请填写空间 UID 或指定收藏夹。要查看本人的收藏夹，也可以在扩展包设置里填写 SESSDATA。");
     const account = await api(ctx, "/x/web-interface/nav", {}, { session });
-    if (!account || !account.isLogin || !account.mid) fail("invalid_params", "收藏夹账号的登录状态已失效。");
+    if (!account || !account.isLogin || !account.mid) fail("invalid_params", "登录状态已失效，请在扩展包设置里更新 SESSDATA。");
     uid = String(account.mid);
   }
   const data = await api(ctx, "/x/v3/fav/folder/created/list-all", { up_mid: uid }, { session });
@@ -254,8 +255,7 @@ async function detail(ctx, input) {
 async function playback(ctx, input) {
   const bvid = (input.ref || {}).id;
   if (!BV.test(bvid)) return [];
-  // Conflux 把来源实例的参数传给播放扩展。https://docs.conflux.one/author/playback.html
-  const session = readSession(input.params || {});
+  const session = readSession(ctx);
   const data = await view(ctx, bvid);
   if (!data || (input.season != null && Number(input.season) !== 1)) return [];
   const number = input.episode == null ? 1 : Number(input.episode);
@@ -293,38 +293,34 @@ async function openList(ctx, input) {
 definePackage({
   id: "local.conflux.bilibili.video",
   title: "哔哩哔哩视频",
-  version: "1.1.0",
+  version: "1.2.0",
   engine: 1,
   permissions: { network: ["https://api.bilibili.com", "https://search.bilibili.com"] },
+  settings: [
+    { name: "sessdata", title: "SESSDATA（全包共用）", type: "text",
+      description: "所有视频和分 P 都使用此账号请求 1080P，也可读取本人的收藏夹。留空以游客身份播放。" },
+  ],
   extensions: [
     {
       type: "widget", id: "popular", title: "B站热门视频", template: "ranked-list",
       description: "浏览 B 站全站排行榜，点标题展开完整榜单。",
       headerIntent: "list", ref: { source: "custom", id: "bili:popular" },
-      params: [{ name: "session", title: "本人 SESSDATA（选填）", type: "text",
-        description: "填入后自动使用该账号请求高清播放，留空按游客播放。" }],
       cache: { ttlSeconds: 300 }, load: popular,
     },
     {
       type: "widget", id: "creator", title: "UP 主投稿", template: "backdrop-rail",
       description: "浏览指定 UP 主的投稿。可重复添加，每个组件选一位 UP 主。",
       headerIntent: "list", ref: { source: "custom", id: "bili:creator" },
-      params: [
-        { name: "uid", title: "UP 主 UID 或空间链接", type: "text", required: true },
-        { name: "session", title: "本人 SESSDATA（选填）", type: "text",
-          description: "填入后自动使用该账号请求高清播放，留空按游客播放。" },
-      ],
+      params: [{ name: "uid", title: "UP 主 UID 或空间链接", type: "text", required: true }],
       cache: { ttlSeconds: 180 }, load: creator,
     },
     {
       type: "widget", id: "favorites", title: "我的收藏夹", template: "ranked-list",
-      description: "填 UID 浏览该账号创建的收藏夹，或填收藏夹链接直接展示其中的视频。",
+      description: "填 UID 或收藏夹链接。已在扩展包设置中填写 SESSDATA 时，两项留空即可浏览本人的收藏夹。",
       headerIntent: "list", ref: { source: "custom", id: "bili:favorites" },
       params: [
         { name: "uid", title: "空间 UID 或空间链接", type: "text" },
         { name: "folder", title: "指定收藏夹 ID 或链接（优先使用）", type: "text" },
-        { name: "session", title: "本人 SESSDATA（选填）", type: "text",
-          description: "填入后可留空 UID 查看本人的收藏夹，播放时也会自动使用该账号请求高清。" },
       ],
       cache: { ttlSeconds: 0 }, load: favorites,
     },
@@ -335,8 +331,6 @@ definePackage({
     {
       type: "search", id: "videos", title: "B站视频搜索",
       description: "搜索全站普通投稿，或粘贴 BV 号、视频长链接。",
-      params: [{ name: "session", title: "本人 SESSDATA（选填）", type: "text",
-        description: "填入后自动使用该账号请求高清播放，留空按游客播放。" }],
       cache: { ttlSeconds: 180 }, search: search,
     },
     { type: "detail", id: "video-detail", title: "B站视频详情",
