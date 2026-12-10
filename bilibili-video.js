@@ -10,7 +10,7 @@ function fail(code, message, retryable = false) {
 }
 
 async function request(ctx, url, query, { session = "", ttl = 0 } = {}) {
-  const headers = { "User-Agent": "ConfluxBiliVideo/1.0" };
+  const headers = { "User-Agent": "ConfluxBiliVideo/1.1" };
   if (session) {
     if (!url.startsWith(BILI_API + "/")) fail("internal", "账号信息只能发送到 B 站 API。");
     headers.Cookie = "SESSDATA=" + session;
@@ -35,8 +35,8 @@ async function api(ctx, path, query, options) {
   if (body.code === 0) return body.data;
   if (path === "/x/web-interface/view" && [-404, 62002].includes(body.code)) return null;
   if ([-352, -412, -509, 412, 429].includes(body.code)) fail("rate_limited", "B 站暂时限制了这个请求（" + body.code + "）。请稍后再试。", true);
-  if (body.code === -101 && (path.startsWith("/x/v3/fav/") || path === "/x/web-interface/nav")) {
-    fail("invalid_params", "请检查收藏夹组件中本人账号的登录状态。");
+  if (body.code === -101 && (path.startsWith("/x/v3/fav/") || path === "/x/web-interface/nav" || path === "/x/player/playurl")) {
+    fail("invalid_params", "请在当前入口填写或更新本人的 SESSDATA。");
   }
   fail("unavailable", "B 站返回 " + body.code + "：" + String(body.message || "此内容暂不可用"), [-500, -502, -503, -504].includes(body.code));
 }
@@ -142,7 +142,7 @@ function folderID(value) {
   return match[1];
 }
 
-function favoriteSession(params) {
+function readSession(params) {
   const token = String(params.session || "").trim().replace(/^SESSDATA=/i, "");
   if (token && (!/^[\x21-\x7e]+$/.test(token) || token.includes(";"))) {
     fail("invalid_params", "账号配置只填写 SESSDATA 的值。");
@@ -151,7 +151,7 @@ function favoriteSession(params) {
 }
 
 async function folderVideos(ctx, input, fid) {
-  const session = favoriteSession(input.params || {});
+  const session = readSession(input.params || {});
   const page = pageOf(input);
   const data = await api(ctx, "/x/v3/fav/resource/list", {
     media_id: fid, pn: page, ps: PAGE_SIZE, order: "mtime",
@@ -164,7 +164,7 @@ async function folderVideos(ctx, input, fid) {
 async function favorites(ctx, input) {
   const params = input.params || {};
   if (String(params.folder || "").trim()) return folderVideos(ctx, input, folderID(params.folder));
-  const session = favoriteSession(params);
+  const session = readSession(params);
   let uid;
   if (String(params.uid || "").trim()) {
     uid = userID(params.uid);
@@ -240,7 +240,7 @@ async function detail(ctx, input) {
   const result = videoItem(data);
   if (!result) return null;
   const watchURL = "https://www.bilibili.com/video/" + bvid + "/";
-  result.overview = [String(data.desc || "").trim(), "B 站原视频 " + watchURL].filter(Boolean).join("\n\n");
+  result.overview = ["B 站原视频 " + watchURL, String(data.desc || "").trim()].filter(Boolean).join("\n\n");
   result.runtimeSeconds = Number(data.duration) || 0;
   if (Array.isArray(data.pages) && data.pages.length > 1) {
     result.episodes = data.pages.map(part => ({
@@ -254,20 +254,28 @@ async function detail(ctx, input) {
 async function playback(ctx, input) {
   const bvid = (input.ref || {}).id;
   if (!BV.test(bvid)) return [];
+  // Conflux 把来源实例的参数传给播放扩展。https://docs.conflux.one/author/playback.html
+  const session = readSession(input.params || {});
   const data = await view(ctx, bvid);
   if (!data || (input.season != null && Number(input.season) !== 1)) return [];
   const number = input.episode == null ? 1 : Number(input.episode);
   const pages = Array.isArray(data.pages) && data.pages.length ? data.pages : [{ page: 1, cid: data.cid }];
   const part = pages.find(entry => Number(entry.page) === number);
   if (!part || !part.cid) return [];
-  const stream = await api(ctx, "/x/player/playurl", { bvid, cid: part.cid });
+  const query = { bvid, cid: part.cid };
+  if (session) {
+    query.qn = 80; // 1080P，实际清晰度由 B 站返回。
+    query.fnval = 1; // 请求带音轨的 MP4 单文件线路。
+  }
+  const stream = await api(ctx, "/x/player/playurl", query, { session });
   // 多个 durl 是连续分段，不可把第一段当作完整视频。这里只返回整段线路和它的备份。
   if (!stream || !Array.isArray(stream.durl) || stream.durl.length !== 1) return [];
   const media = stream.durl[0];
   const links = [media.url].concat(media.backup_url || []).map(url => String(url || "").replace(/^\/\//, "https://"));
   const urls = [...new Set(links.filter(url => /^https?:\/\//i.test(url)))];
-  const index = (stream.accept_quality || []).indexOf(stream.quality);
-  const quality = (stream.accept_description || [])[index] || "";
+  const index = (stream.accept_quality || []).map(String).indexOf(String(stream.quality));
+  const quality = (stream.accept_description || [])[index]
+    || ({ 6: "240P", 16: "360P", 32: "480P", 64: "720P", 80: "1080P" })[stream.quality] || "";
   return urls.map((url, i) => ({
     id: "line-" + (i + 1), name: i ? "备用线路 " + i : "B 站", description: quality, url,
   }));
@@ -285,7 +293,7 @@ async function openList(ctx, input) {
 definePackage({
   id: "local.conflux.bilibili.video",
   title: "哔哩哔哩视频",
-  version: "1.0.0",
+  version: "1.1.0",
   engine: 1,
   permissions: { network: ["https://api.bilibili.com", "https://search.bilibili.com"] },
   extensions: [
@@ -293,13 +301,19 @@ definePackage({
       type: "widget", id: "popular", title: "B站热门视频", template: "ranked-list",
       description: "浏览 B 站全站排行榜，点标题展开完整榜单。",
       headerIntent: "list", ref: { source: "custom", id: "bili:popular" },
+      params: [{ name: "session", title: "本人 SESSDATA（选填）", type: "text",
+        description: "填入后自动使用该账号请求高清播放，留空按游客播放。" }],
       cache: { ttlSeconds: 300 }, load: popular,
     },
     {
       type: "widget", id: "creator", title: "UP 主投稿", template: "backdrop-rail",
       description: "浏览指定 UP 主的投稿。可重复添加，每个组件选一位 UP 主。",
       headerIntent: "list", ref: { source: "custom", id: "bili:creator" },
-      params: [{ name: "uid", title: "UP 主 UID 或空间链接", type: "text", required: true }],
+      params: [
+        { name: "uid", title: "UP 主 UID 或空间链接", type: "text", required: true },
+        { name: "session", title: "本人 SESSDATA（选填）", type: "text",
+          description: "填入后自动使用该账号请求高清播放，留空按游客播放。" },
+      ],
       cache: { ttlSeconds: 180 }, load: creator,
     },
     {
@@ -309,8 +323,8 @@ definePackage({
       params: [
         { name: "uid", title: "空间 UID 或空间链接", type: "text" },
         { name: "folder", title: "指定收藏夹 ID 或链接（优先使用）", type: "text" },
-        { name: "session", title: "本人 SESSDATA（私有收藏选填）", type: "text",
-          description: "只用于 B 站账号和收藏夹请求。填入后可留空 UID 查看本人的收藏夹。" },
+        { name: "session", title: "本人 SESSDATA（选填）", type: "text",
+          description: "填入后可留空 UID 查看本人的收藏夹，播放时也会自动使用该账号请求高清。" },
       ],
       cache: { ttlSeconds: 0 }, load: favorites,
     },
@@ -320,7 +334,10 @@ definePackage({
     },
     {
       type: "search", id: "videos", title: "B站视频搜索",
-      description: "搜索全站普通投稿，或粘贴 BV 号、视频长链接。", cache: { ttlSeconds: 180 }, search: search,
+      description: "搜索全站普通投稿，或粘贴 BV 号、视频长链接。",
+      params: [{ name: "session", title: "本人 SESSDATA（选填）", type: "text",
+        description: "填入后自动使用该账号请求高清播放，留空按游客播放。" }],
+      cache: { ttlSeconds: 180 }, search: search,
     },
     { type: "detail", id: "video-detail", title: "B站视频详情",
       accepts: { sources: ["custom"], mediaTypes: ["movie"] }, load: detail },
