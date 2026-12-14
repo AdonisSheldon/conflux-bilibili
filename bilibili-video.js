@@ -10,7 +10,7 @@ function fail(code, message, retryable = false) {
   throw ExtensionError({ code, message, retryable });
 }
 
-async function request(ctx, url, query, { session = "", ttl = 0 } = {}) {
+async function request(ctx, url, query, { session = "", ttl = 0, timeoutMs } = {}) {
   const headers = { "User-Agent": BILI_USER_AGENT };
   if (session) {
     if (!url.startsWith(BILI_API + "/")) fail("internal", "账号信息只能发送到 B 站 API。");
@@ -18,6 +18,7 @@ async function request(ctx, url, query, { session = "", ttl = 0 } = {}) {
   }
   const response = await ctx.http.get(url, {
     query, headers, followRedirects: !session, cacheTtlSeconds: session ? 0 : ttl,
+    ...(timeoutMs ? { timeoutMs } : {}),
   });
   if (!response || typeof response.status !== "number") fail("unavailable", "未收到 B 站的 HTTP 响应。", true);
   const status = response.status;
@@ -145,8 +146,10 @@ function folderID(value) {
 
 // 包设置由所有入口共享。https://docs.conflux.one/author/settings.html
 function readSession(ctx) {
-  const token = String((ctx.settings || {}).sessdata || "").trim().replace(/^SESSDATA=/i, "");
-  if (token && (!/^[\x21-\x7e]+$/.test(token) || token.includes(";"))) {
+  const unquote = value => value.trim().replace(/^(['"])(.*)\1$/, "$2").trim();
+  const input = String((ctx.settings || {}).sessdata || "").replace(/[‘’]/g, "'").replace(/[“”]/g, '"');
+  const token = unquote(unquote(input).replace(/^SESSDATA=/i, ""));
+  if (token && (!/^[\x21-\x7e]+$/.test(token) || /[;'"]/.test(token))) {
     fail("invalid_params", "请在扩展包设置里只填写本人的 SESSDATA 值。");
   }
   return token;
@@ -257,6 +260,17 @@ async function detail(ctx, input) {
   return result;
 }
 
+async function loginStatus(ctx, session) {
+  try {
+    const account = await api(ctx, "/x/web-interface/nav", {}, { session, timeoutMs: 2500 });
+    if (account && account.isLogin === true && account.mid) return "已登录";
+    if (account && account.isLogin === false) return "登录未生效";
+  } catch (error) {
+    if (error && error.code === "invalid_params") return "登录未生效";
+  }
+  return "登录状态未确认";
+}
+
 async function playback(ctx, input) {
   const bvid = (input.ref || {}).id;
   if (!BV.test(bvid)) return [];
@@ -267,25 +281,28 @@ async function playback(ctx, input) {
   const pages = Array.isArray(data.pages) && data.pages.length ? data.pages : [{ page: 1, cid: data.cid }];
   const part = pages.find(entry => Number(entry.page) === number);
   if (!part || !part.cid) return [];
-  const query = { bvid, cid: part.cid };
-  if (session) {
-    query.qn = 80; // 1080P，实际清晰度由 B 站返回。
-    query.fnval = 1; // 请求带音轨的 MP4 单文件线路。
-  }
+  // 请求移动端带音轨的 1080P MP4，按实际返回的画质显示。
+  const query = { bvid, cid: part.cid, qn: 80, fnval: 1, platform: "html5", high_quality: 1 };
   const stream = await api(ctx, "/x/player/playurl", query, { session });
   // 多个 durl 是连续分段，不可把第一段当作完整视频。这里只返回整段线路和它的备份。
   if (!stream || !Array.isArray(stream.durl) || stream.durl.length !== 1) return [];
   const media = stream.durl[0];
   const links = [media.url].concat(media.backup_url || []).map(url => String(url || "").replace(/^\/\//, "https://"));
   const urls = [...new Set(links.filter(url => /^https?:\/\//i.test(url)))];
-  const index = (stream.accept_quality || []).map(String).indexOf(String(stream.quality));
-  const quality = (stream.accept_description || [])[index]
-    || ({ 6: "240P", 16: "360P", 32: "480P", 64: "720P", 80: "1080P" })[stream.quality] || "";
+  const levels = (stream.accept_quality || []).map(Number);
+  const selected = Number(stream.quality);
+  const quality = ({ 6: "240P", 16: "360P", 32: "480P", 64: "720P", 74: "720P60", 80: "1080P" })[selected]
+    || (stream.accept_description || [])[levels.indexOf(selected)] || "";
+  let status = session ? "" : "游客";
+  if (session && selected < 80) status = await loginStatus(ctx, session);
+  const description = selected < 80 && quality && Math.max(...levels) === selected
+    ? "本次 MP4 最高 " + quality : quality;
   // 播放器单独请求媒体，主备线路都需要来源页和客户端标识。账号 Cookie 仅用于 B 站 API。
   // https://docs.conflux.one/playback.html
   const headers = { Referer: videoPage(bvid), "User-Agent": BILI_USER_AGENT };
   return urls.map((url, i) => ({
-    id: "line-" + (i + 1), name: i ? "备用线路 " + i : "B 站", description: quality, url,
+    id: "line-" + (i + 1), name: [i ? "备用线路 " + i : "B 站", quality, status].filter(Boolean).join(" · "),
+    description, url,
     headers, skipRedirectProbe: true,
   }));
 }
@@ -302,12 +319,12 @@ async function openList(ctx, input) {
 definePackage({
   id: "local.conflux.bilibili.video",
   title: "哔哩哔哩视频",
-  version: "1.2.1",
+  version: "1.2.2",
   engine: 1,
   permissions: { network: ["https://api.bilibili.com", "https://search.bilibili.com"] },
   settings: [
     { name: "sessdata", title: "SESSDATA（全包共用）", type: "text",
-      description: "所有视频和分 P 都使用此账号请求 1080P，也可读取本人的收藏夹。留空以游客身份播放。" },
+      description: "只填 SESSDATA 的值，保留原编码。全包共用，留空为游客。所有视频和分 P 都请求 1080P，实际画质见播放线路。" },
   ],
   extensions: [
     {
