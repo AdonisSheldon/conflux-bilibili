@@ -1,6 +1,7 @@
 // Conflux Engine 1 · https://docs.conflux.one/architecture.html
 // 同一个包注册三个首页组件。它们和全站搜索共享 BV 号、详情页和播放逻辑。
 const BILI_API = "https://api.bilibili.com";
+const BILI_USER_AGENT = "ConfluxBiliVideo/1.2";
 const SEARCH_PAGE = "https://search.bilibili.com/video";
 const PAGE_SIZE = 20;
 const BV = /^BV[0-9A-Za-z]{10}$/;
@@ -10,7 +11,7 @@ function fail(code, message, retryable = false) {
 }
 
 async function request(ctx, url, query, { session = "", ttl = 0 } = {}) {
-  const headers = { "User-Agent": "ConfluxBiliVideo/1.2" };
+  const headers = { "User-Agent": BILI_USER_AGENT };
   if (session) {
     if (!url.startsWith(BILI_API + "/")) fail("internal", "账号信息只能发送到 B 站 API。");
     headers.Cookie = "SESSDATA=" + session;
@@ -233,6 +234,10 @@ async function search(ctx, input) {
   return pageResult(videoItems(rows.filter(row => row.type === "video")), page, page < Number(data.numPages));
 }
 
+function videoPage(bvid) {
+  return "https://www.bilibili.com/video/" + bvid + "/";
+}
+
 async function detail(ctx, input) {
   const bvid = (input.ref || {}).id;
   if (!BV.test(bvid)) return null;
@@ -240,7 +245,7 @@ async function detail(ctx, input) {
   if (!data) return null;
   const result = videoItem(data);
   if (!result) return null;
-  const watchURL = "https://www.bilibili.com/video/" + bvid + "/";
+  const watchURL = videoPage(bvid);
   result.overview = ["B 站原视频 " + watchURL, String(data.desc || "").trim()].filter(Boolean).join("\n\n");
   result.runtimeSeconds = Number(data.duration) || 0;
   if (Array.isArray(data.pages) && data.pages.length > 1) {
@@ -276,8 +281,12 @@ async function playback(ctx, input) {
   const index = (stream.accept_quality || []).map(String).indexOf(String(stream.quality));
   const quality = (stream.accept_description || [])[index]
     || ({ 6: "240P", 16: "360P", 32: "480P", 64: "720P", 80: "1080P" })[stream.quality] || "";
+  // 播放器单独请求媒体，主备线路都需要来源页和客户端标识。账号 Cookie 仅用于 B 站 API。
+  // https://docs.conflux.one/playback.html
+  const headers = { Referer: videoPage(bvid), "User-Agent": BILI_USER_AGENT };
   return urls.map((url, i) => ({
     id: "line-" + (i + 1), name: i ? "备用线路 " + i : "B 站", description: quality, url,
+    headers, skipRedirectProbe: true,
   }));
 }
 
@@ -293,7 +302,7 @@ async function openList(ctx, input) {
 definePackage({
   id: "local.conflux.bilibili.video",
   title: "哔哩哔哩视频",
-  version: "1.2.0",
+  version: "1.2.1",
   engine: 1,
   permissions: { network: ["https://api.bilibili.com", "https://search.bilibili.com"] },
   settings: [
